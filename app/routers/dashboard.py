@@ -1,17 +1,26 @@
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends
 from app.database import db
 from app.utils.auth import get_current_user
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
 @router.get("")
 async def dashboard(user=Depends(get_current_user)):
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    start_7d = (datetime.now(timezone.utc) - timedelta(days=6)).strftime("%Y-%m-%d")
+    now_ist = datetime.now(IST)
+    today = now_ist.strftime("%Y-%m-%d")
+    start_7d_dt = now_ist - timedelta(days=6)
+    start_7d = start_7d_dt.strftime("%Y-%m-%d")
+    # Convert start of 7-day IST window to UTC ISO string for created_at comparison
+    start_7d_utc_iso = datetime(
+        start_7d_dt.year, start_7d_dt.month, start_7d_dt.day, tzinfo=IST
+    ).astimezone(timezone.utc).isoformat()
 
     trend_pipeline = [
-        {"$match": {"created_at": {"$gte": start_7d}}},
+        {"$match": {"created_at": {"$gte": start_7d_utc_iso}}},
         {"$group": {
             "_id": {"$substr": ["$created_at", 0, 10]},
             "sales": {"$sum": "$grand_total"},
@@ -22,7 +31,7 @@ async def dashboard(user=Depends(get_current_user)):
 
     trend = []
     for i in range(6, -1, -1):
-        dt = datetime.now(timezone.utc) - timedelta(days=i)
+        dt = now_ist - timedelta(days=i)
         d = dt.strftime("%Y-%m-%d")
         rec = trend_docs.get(d, {"sales": 0, "count": 0})
         trend.append({
@@ -50,7 +59,7 @@ async def dashboard(user=Depends(get_current_user)):
     active_vehicles = await db.jobcards.find(
         {"status": {"$ne": "invoiced"}}, {"_id": 0}
     ).sort("created_at", -1).to_list(50)
-    
+
     recent = await db.invoices.find({}, {"_id": 0}).sort("created_at", -1).to_list(10)
 
     low_stock = await db.inventory.find(

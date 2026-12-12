@@ -1,6 +1,6 @@
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, APIRouter
 from starlette.middleware.cors import CORSMiddleware
 
@@ -9,7 +9,7 @@ from app.database import db, client
 from app.models.erp import InventoryItem, JobCard, new_id, now_iso
 from app.models.supplier_purchase import Supplier
 from app.models.staff_payroll import Staff, Expense
-from app.utils.auth import hash_password, verify_password
+from app.utils.auth import hash_password
 
 from app.routers import (
     auth, shop, mechanic, inventory, jobcards,
@@ -19,6 +19,13 @@ from app.routers import (
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("erp")
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def shop_today_iso() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
 
 async def seed_demo_data():
     parts = [
@@ -70,7 +77,7 @@ async def seed_demo_data():
         obj = JobCard(**jc)
         await db.jobcards.insert_one(obj.model_dump())
 
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = shop_today_iso()
     for e in [
         {"category": "Electricity", "amount": 320, "date": today, "note": "Daily estimate"},
         {"category": "Tea/Snacks", "amount": 180, "date": today, "note": "Staff"},
@@ -80,48 +87,56 @@ async def seed_demo_data():
 
     logger.info("Demo data seeded")
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup tasks
     await db.users.create_index("email", unique=True)
     await db.inventory.create_index("name")
     await db.inventory.create_index("barcode")
     await db.jobcards.create_index("status")
+    await db.jobcards.create_index("phone")
     await db.invoices.create_index("invoice_no", unique=True)
+    await db.invoices.create_index("created_at")
+    await db.invoices.create_index("customer_phone")
+    await db.expenses.create_index("date")
 
-    existing = await db.users.find_one({"email": settings.ADMIN_EMAIL})
+    admin_email = settings.ADMIN_EMAIL.lower().strip()
+    existing = await db.users.find_one({"email": admin_email})
     if not existing:
         await db.users.insert_one({
             "id": new_id(),
-            "email": settings.ADMIN_EMAIL,
+            "email": admin_email,
             "password_hash": hash_password(settings.ADMIN_PASSWORD),
             "name": "Shop Owner",
             "role": "owner",
             "created_at": now_iso(),
         })
-        logger.info(f"Seeded admin user {settings.ADMIN_EMAIL}")
-    elif not verify_password(settings.ADMIN_PASSWORD, existing["password_hash"]):
-        await db.users.update_one({"email": settings.ADMIN_EMAIL}, {"$set": {"password_hash": hash_password(settings.ADMIN_PASSWORD)}})
+        logger.info(f"Seeded admin user {admin_email}")
 
-    pins = ["1001", "1002", "1003", "1004", "1005", "1006"]
-    idx = 0
-    async for s in db.staff.find({"$or": [{"pin": ""}, {"pin": {"$exists": False}}]}):
-        if idx < len(pins):
-            await db.staff.update_one({"id": s["id"]}, {"$set": {"pin": pins[idx]}})
-            idx += 1
+    used_pins = set()
+    async for s in db.staff.find({"pin": {"$nin": ["", None]}}):
+        used_pins.add(str(s["pin"]))
+
+    next_pin = 1001
+    async for s in db.staff.find({"$or": [{"pin": ""}, {"pin": {"$exists": False}}, {"pin": None}]}):
+        while str(next_pin) in used_pins:
+            next_pin += 1
+        assigned_pin = str(next_pin)
+        used_pins.add(assigned_pin)
+        await db.staff.update_one({"id": s["id"]}, {"$set": {"pin": assigned_pin}})
+        next_pin += 1
 
     if await db.inventory.count_documents({}) == 0:
         await seed_demo_data()
-        
+
     yield
-    
-    # Shutdown tasks
+
     client.close()
+
 
 app = FastAPI(title="Two-Wheeler ERP", lifespan=lifespan)
 api = APIRouter(prefix="/api")
 
-# Attach sub-routers to main API router
 api.include_router(auth.router)
 api.include_router(shop.router)
 api.include_router(mechanic.router)
