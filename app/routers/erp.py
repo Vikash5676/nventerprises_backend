@@ -99,13 +99,14 @@ class InvoiceLine(BaseModel):
     hsn_sac: str = ""
     qty: float = 1.0
     unit_price: float = 0.0
+    discount_type: str = ""
+    discount_value: float = 0.0
     gst_rate: float = 18.0
     taxable: float = 0.0
     cgst: float = 0.0
     sgst: float = 0.0
     igst: float = 0.0
     total: float = 0.0
-
 
 class InvoiceCreate(BaseModel):
     customer_name: str
