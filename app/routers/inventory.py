@@ -1,11 +1,24 @@
 import re
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, HTTPException, Depends
 from app.database import db
 from app.models.erp import InventoryItem, InventoryUpsert, BulkImportBody, new_id, now_iso
 from app.utils.auth import get_current_user
 
 router = APIRouter(prefix="/inventory", tags=["Inventory"])
+
+
+def _normalize_models(models: Optional[List[str]]) -> List[str]:
+    if not models:
+        return []
+    seen = set()
+    cleaned: List[str] = []
+    for m in models:
+        val = str(m).strip()
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            cleaned.append(val)
+    return cleaned
 
 
 async def _log_movement(
@@ -39,6 +52,7 @@ async def list_inventory(q: Optional[str] = None, user=Depends(get_current_user)
                 {"name": {"$regex": escaped, "$options": "i"}},
                 {"barcode": clean_q},
                 {"hsn_sac": {"$regex": escaped, "$options": "i"}},
+                {"compatible_models": {"$regex": escaped, "$options": "i"}},
             ]
         }
     docs = await db.inventory.find(query, {"_id": 0}).sort("name", 1).to_list(2000)
@@ -61,6 +75,7 @@ async def inventory_bulk_import(body: BulkImportBody, user=Depends(get_current_u
             "name": name,
             "item_type": r.item_type,
             "hsn_sac": r.hsn_sac.strip(),
+            "compatible_models": _normalize_models(r.compatible_models),
             "stock": stock_val,
             "unit_price": price_val,
             "low_stock_threshold": threshold_val,
@@ -102,6 +117,7 @@ async def create_inventory(body: InventoryUpsert, user=Depends(get_current_user)
     data["name"] = data["name"].strip()
     if not data["name"]:
         raise HTTPException(400, detail="Item name is required")
+    data["compatible_models"] = _normalize_models(data.get("compatible_models"))
     data["barcode"] = data["barcode"].strip() if data.get("barcode") and data["barcode"].strip() else None
     data["stock"] = max(0.0, float(data.get("stock", 0.0))) if data["item_type"] == "part" else 0.0
     data["unit_price"] = max(0.0, float(data.get("unit_price", 0.0)))
@@ -124,6 +140,7 @@ async def update_inventory(item_id: str, body: InventoryUpsert, user=Depends(get
     data["name"] = data["name"].strip()
     if not data["name"]:
         raise HTTPException(400, detail="Item name is required")
+    data["compatible_models"] = _normalize_models(data.get("compatible_models"))
     data["barcode"] = data["barcode"].strip() if data.get("barcode") and data["barcode"].strip() else None
     data["stock"] = max(0.0, float(data.get("stock", 0.0))) if data["item_type"] == "part" else 0.0
     data["unit_price"] = max(0.0, float(data.get("unit_price", 0.0)))
