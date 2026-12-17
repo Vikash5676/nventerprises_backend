@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from app.database import db
 from app.models.erp import Invoice, InvoiceCreate, InvoiceLine, new_id, now_iso
 from app.utils.auth import get_current_user
+from collections import defaultdict
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
@@ -12,6 +13,15 @@ async def _next_invoice_no() -> str:
     count = await db.invoices.count_documents({})
     return f"INV-{count + 1:05d}"
 
+def _part_qty_map(lines: list) -> dict:
+    totals = defaultdict(float)
+    for l in lines or []:
+        d = l.model_dump() if hasattr(l, "model_dump") else dict(l)
+        item_id = d.get("item_id")
+        if item_id and d.get("item_type") == "part":
+            qty = max(0.0, float(d.get("qty") or 0.0))
+            totals[item_id] = round(totals[item_id] + qty, 3)
+    return totals
 
 @router.get("")
 async def list_invoices(q: Optional[str] = None, user=Depends(get_current_user)):
