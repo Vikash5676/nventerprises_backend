@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from app.database import db
 from app.models.erp import Invoice, InvoiceCreate, InvoiceLine, new_id, now_iso
 from app.utils.auth import get_current_user
+from pydantic import BaseModel
 
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
 
@@ -90,7 +91,7 @@ async def create_invoice(body: InvoiceCreate, user=Depends(get_current_user)):
 
     total_discount = round((gross_subtotal - net_after_line_disc) + bill_discount, 2)
 
-    # 3. Compute GST per line and deduct inventory stock for linked parts
+    # 3. Compute GST per line
     computed_lines = []
     subtotal = 0.0
     cgst_total = 0.0
@@ -141,22 +142,6 @@ async def create_invoice(body: InvoiceCreate, user=Depends(get_current_user)):
             )
         )
 
-        # Deduct stock only if linked to an existing inventory part
-        if raw.item_id and raw.item_type == "part" and entry["qty"] > 0:
-            inv_doc = await db.inventory.find_one({"id": raw.item_id})
-            if inv_doc:
-                new_stock = round(max(0.0, float(inv_doc.get("stock", 0.0)) - entry["qty"]), 2)
-                await db.inventory.update_one({"id": raw.item_id}, {"$set": {"stock": new_stock}})
-                await db.stock_movements.insert_one({
-                    "id": new_id(),
-                    "item_id": raw.item_id,
-                    "item_name": entry["name"],
-                    "delta": -float(entry["qty"]),
-                    "reason": "invoice_sale",
-                    "reference_id": None,
-                    "created_at": now_iso(),
-                })
-
     grand_total = round(subtotal + cgst_total + sgst_total + igst_total, 2)
     cash_amt = max(0.0, float(body.cash_amount or 0.0))
     upi_amt = max(0.0, float(body.upi_amount or 0.0))
@@ -164,6 +149,18 @@ async def create_invoice(body: InvoiceCreate, user=Depends(get_current_user)):
 
     if udhaar_amt > 0 and not (body.customer_phone or "").strip():
         raise HTTPException(400, detail="Customer phone is required when billing on Udhaar")
+
+    # Release draft reservations on the linked job card before creating invoice
+    job_card_doc = None
+    if body.job_card_id:
+        job_card_doc = await db.jobcards.find_one({"id": body.job_card_id})
+        if job_card_doc:
+            for item_id, res_qty in _part_qty_map(job_card_doc.get("draft_lines", [])).items():
+                if res_qty > 0:
+                    await db.inventory.update_one(
+                        {"id": item_id},
+                        {"$inc": {"reserved_qty": -res_qty}},
+                    )
 
     inv = Invoice(
         invoice_no=await _next_invoice_no(),
@@ -190,10 +187,106 @@ async def create_invoice(body: InvoiceCreate, user=Depends(get_current_user)):
     )
     await db.invoices.insert_one(inv.model_dump())
 
+    # Deduct physical stock only for existing inventory parts (custom items have item_id = None)
+    for line in computed_lines:
+        if line.item_id and line.item_type == "part" and line.qty > 0:
+            inv_doc = await db.inventory.find_one({"id": line.item_id})
+            if inv_doc:
+                new_stock = round(max(0.0, float(inv_doc.get("stock", 0.0)) - line.qty), 2)
+                await db.inventory.update_one(
+                    {"id": line.item_id},
+                    {"$set": {"stock": new_stock}},
+                )
+                await db.stock_movements.insert_one({
+                    "id": new_id(),
+                    "item_id": line.item_id,
+                    "item_name": line.name,
+                    "delta": -float(line.qty),
+                    "reason": "invoice_sale",
+                    "reference_id": inv.id,
+                    "created_at": now_iso(),
+                })
+
     if body.job_card_id:
         await db.jobcards.update_one(
             {"id": body.job_card_id},
-            {"$set": {"status": "invoiced", "invoice_id": inv.id, "updated_at": now_iso()}},
+            {
+                "$set": {
+                    "status": "invoiced",
+                    "invoice_id": inv.id,
+                    "draft_lines": [],
+                    "updated_at": now_iso(),
+                }
+            },
         )
 
     return inv.model_dump()
+
+class ReturnItemBody(BaseModel):
+    line_index: int
+    return_qty: float
+    reason: str = "customer_return"
+
+@router.post("/{invoice_id}/return")
+async def return_invoice_item(invoice_id: str, body: ReturnItemBody, user=Depends(get_current_user)):
+    inv = await db.invoices.find_one({"id": invoice_id})
+    if not inv:
+        raise HTTPException(404, detail="Invoice not found")
+
+    lines = inv.get("lines", [])
+    if body.line_index < 0 or body.line_index >= len(lines):
+        raise HTTPException(400, detail="Invalid line index")
+
+    line = lines[body.line_index]
+    qty = float(line.get("qty", 0))
+    ret_qty = float(body.return_qty)
+    if ret_qty <= 0 or ret_qty > qty:
+        raise HTTPException(400, detail=f"Return qty must be between 0.5 and {qty}")
+
+    restocked = False
+    # Only restock if linked to an inventory part (custom/manual parts have item_id = None)
+    if line.get("item_id") and line.get("item_type") == "part":
+        inv_doc = await db.inventory.find_one({"id": line["item_id"]})
+        if inv_doc:
+            new_stock = round(float(inv_doc.get("stock", 0.0)) + ret_qty, 2)
+            await db.inventory.update_one(
+                {"id": line["item_id"]},
+                {"$set": {"stock": new_stock}},
+            )
+            await db.stock_movements.insert_one({
+                "id": new_id(),
+                "item_id": line["item_id"],
+                "item_name": line["name"],
+                "delta": ret_qty,
+                "reason": "invoice_return",
+                "reference_id": invoice_id,
+                "created_at": now_iso(),
+            })
+            restocked = True
+
+    refund_ratio = ret_qty / qty if qty > 0 else 0
+    refund_amount = round(float(line.get("total", 0)) * refund_ratio, 2)
+
+    await db.invoice_returns.insert_one({
+        "id": new_id(),
+        "invoice_id": invoice_id,
+        "invoice_no": inv.get("invoice_no"),
+        "item_id": line.get("item_id"),
+        "item_name": line.get("name"),
+        "return_qty": ret_qty,
+        "refund_amount": refund_amount,
+        "restocked": restocked,
+        "reason": body.reason,
+        "created_at": now_iso(),
+    })
+
+    return {
+        "ok": True,
+        "restocked": restocked,
+        "refund_amount": refund_amount,
+        "message": (
+            f"Returned {ret_qty} × {line['name']} (Restocked in inventory)"
+            if restocked
+            else f"Returned {ret_qty} × {line['name']} (Custom item — inventory unchanged)"
+        ),
+    }
