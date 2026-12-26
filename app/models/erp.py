@@ -21,6 +21,8 @@ class InventoryItem(BaseModel):
     hsn_sac: str = ""
     stock: float = 0.0
     reserved_qty: float = 0.0
+    low_stock_threshold: float = 5.0
+    rack_location: str = ""
     min_stock: float = 0.0
     unit_price: float = 0.0
     purchase_price: float = 0.0
@@ -31,15 +33,18 @@ class InventoryItem(BaseModel):
 
 class InventoryUpsert(BaseModel):
     name: str
+    sku: Optional[str] = None
+    barcode: Optional[str] = None
     item_type: Literal["part", "labor"] = "part"
     hsn_sac: str = ""
     compatible_models: List[str] = Field(default_factory=list)
     stock: float = 0.0
-    unit_price: float = 0.0
+    reserved_qty: float = 0.0
     low_stock_threshold: float = 5.0
     rack_location: str = ""
+    unit_price: float = 0.0
+    purchase_price: float = 0.0
     gst_rate: float = 18.0
-    barcode: Optional[str] = None
 
 
 class BulkImportRow(BaseModel):

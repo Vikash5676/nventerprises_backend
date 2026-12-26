@@ -119,15 +119,20 @@ async def create_inventory(body: InventoryUpsert, user=Depends(get_current_user)
         raise HTTPException(400, detail="Item name is required")
     data["compatible_models"] = _normalize_models(data.get("compatible_models"))
     data["barcode"] = data["barcode"].strip() if data.get("barcode") and data["barcode"].strip() else None
+    data["hsn_sac"] = (data.get("hsn_sac") or "").strip()
+    data["rack_location"] = (data.get("rack_location") or "").strip()
     data["stock"] = max(0.0, float(data.get("stock", 0.0))) if data["item_type"] == "part" else 0.0
+    data["reserved_qty"] = max(0.0, float(data.get("reserved_qty", 0.0))) if data["item_type"] == "part" else 0.0
     data["unit_price"] = max(0.0, float(data.get("unit_price", 0.0)))
     data["low_stock_threshold"] = max(0.0, float(data.get("low_stock_threshold", 5.0)))
 
     item = InventoryItem(**data)
-    await db.inventory.insert_one(item.model_dump())
+    doc = item.model_dump()
+    await db.inventory.insert_one(doc)
     if item.item_type == "part" and item.stock > 0:
         await _log_movement(item.id, item.name, item.stock, "initial_stock", item.id)
-    return item.model_dump()
+    doc.pop("_id", None)
+    return doc
 
 
 @router.put("/{item_id}")
