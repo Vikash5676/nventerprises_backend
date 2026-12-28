@@ -19,6 +19,7 @@ class InventoryItem(BaseModel):
     barcode: Optional[str] = None
     item_type: Literal["part", "labor"] = "part"
     hsn_sac: str = ""
+    compatible_models: List[str] = Field(default_factory=list)
     stock: float = 0.0
     reserved_qty: float = 0.0
     low_stock_threshold: float = 5.0
